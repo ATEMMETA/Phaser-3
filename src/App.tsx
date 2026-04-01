@@ -1,12 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Play, Loader2, Sparkles, Code2, Gamepad2, RotateCcw, Trash2, Send, ImagePlus, Download, LayoutTemplate, SplitSquareHorizontal, Music, Terminal, Maximize2, X } from 'lucide-react';
+import { Play, Loader2, Sparkles, Code2, Gamepad2, RotateCcw, Trash2, Send, ImagePlus, Download, SplitSquareHorizontal, Music, Terminal, Maximize2, X, Wrench, Camera } from 'lucide-react';
 import { GoogleGenAI } from '@google/genai';
 import Editor, { DiffEditor } from '@monaco-editor/react';
 import { Panel, Group, Separator } from 'react-resizable-panels';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import ReactMarkdown from 'react-markdown';
-import { DEFAULT_CODE, TEMPLATES } from './templates';
+import { DEFAULT_CODE } from './templates';
 
 const generateHtml = (gameCode: string, assets: {key: string, dataUrl: string}[] = []) => {
   const assetsMap = assets.reduce((acc, asset) => {
@@ -116,6 +116,8 @@ interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  isError?: boolean;
+  errorMessage?: string;
 }
 
 interface LogEntry {
@@ -151,6 +153,7 @@ export default function App() {
   const [isMobile, setIsMobile] = useState(window.innerWidth < 1024);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [showConsole, setShowConsole] = useState(false);
+  const [templateIdea, setTemplateIdea] = useState('');
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -205,7 +208,9 @@ export default function App() {
           return [...prev, {
             id: Date.now().toString(),
             role: 'assistant',
-            content: `I noticed a runtime error in the game: \`${event.data.message}\`. Would you like me to fix it?`
+            content: `I noticed a runtime error in the game: \`${event.data.message}\`. Would you like me to fix it?`,
+            isError: true,
+            errorMessage: event.data.message
           }];
         });
       } else if (event.data?.type === 'CONSOLE_LOG') {
@@ -240,17 +245,87 @@ export default function App() {
     }
   };
 
-  const handleTemplateSelect = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const templateName = e.target.value;
-    if (!templateName) return;
+  const handleGenerateTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!templateIdea.trim() || isGenerating) return;
     
-    if (confirm(`Load ${templateName} template? This will replace your current code.`)) {
-      const newCode = TEMPLATES[templateName as keyof typeof TEMPLATES];
-      setCode(newCode);
-      setOriginalCode(newCode);
-      setPreviewSrc(generateHtml(newCode, uploadedAssets));
-      setIframeKey(Date.now());
-      e.target.value = ''; // Reset dropdown
+    const idea = templateIdea.trim();
+    setTemplateIdea('');
+    
+    if (confirm(`Generate new game from idea: "${idea}"? This will replace your current code.`)) {
+      setMessages([{ id: Date.now().toString(), role: 'user', content: `Generate a complete Phaser 3 game based on this idea: ${idea}` }]);
+      setIsGenerating(true);
+      
+      try {
+        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+        const prompt = `
+You are an expert Phaser 3 game developer.
+The user wants to create a new Phaser 3 game from scratch based on this idea: "${idea}"
+
+Please provide the complete JavaScript code for the game.
+Ensure the code is valid Phaser 3 code.
+The game should attach to a div with id 'game-container' or just use Phaser.AUTO.
+
+CRITICAL PHASER 3 API RULES:
+1. \`fillGradientStyle\` is ONLY available on \`Graphics\` objects, NOT on \`Rectangle\` or other \`Shape\` objects. For Shapes, use \`setFillStyle(color, alpha)\`.
+2. If you need gradients, use a \`Graphics\` object and its \`fillGradientStyle\` method, then \`fillRect\`.
+3. In Phaser 3.60+, \`this.add.particles(x, y, texture, config)\` is the correct signature for creating a particle emitter.
+
+You can use assets from https://labs.phaser.io/assets/
+Common assets:
+- image: 'skies/space3.png', 'sprites/phaser3-logo.png', 'particles/red.png', 'sprites/bomb.png', 'sprites/star.png', 'sprites/platform.png'
+- spritesheet: 'sprites/dude.png' (frameWidth: 32, frameHeight: 48)
+
+Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include any other explanations.
+`;
+
+        const responseStream = await ai.models.generateContentStream({
+          model: 'gemini-3.1-pro-preview',
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: { temperature: 0.4 }
+        });
+
+        let fullText = '';
+        let extractedCode = DEFAULT_CODE;
+
+        for await (const chunk of responseStream) {
+          fullText += chunk.text;
+          const match = fullText.match(/\`\`\`(?:javascript|js)?\n([\s\S]*?)(?:\`\`\`|$)/);
+          if (match) {
+            extractedCode = match[1].trim();
+            setCode(extractedCode);
+          }
+        }
+
+        const finalMatch = fullText.match(/\`\`\`(?:javascript|js)?\n([\s\S]*?)\`\`\`/);
+        if (finalMatch) {
+          extractedCode = finalMatch[1].trim();
+          setCode(extractedCode);
+        }
+
+        setOriginalCode(extractedCode);
+        setPreviewSrc(generateHtml(extractedCode, uploadedAssets));
+        setIframeKey(Date.now());
+        
+        setMessages(prev => [...prev, { 
+          id: Date.now().toString(), 
+          role: 'assistant', 
+          content: `I have generated a new game based on your idea: "${idea}".` 
+        }]);
+        
+        if (isMobile) {
+          setActiveTab('preview');
+        }
+      } catch (error: any) {
+        console.error('AI Error:', error);
+        setMessages(prev => [...prev, { 
+          id: Date.now().toString(), 
+          role: 'assistant', 
+          content: `Error generating template: ${error.message}` 
+        }]);
+      } finally {
+        setIsGenerating(false);
+      }
     }
   };
 
@@ -358,12 +433,9 @@ export default function App() {
     }
   };
 
-  const handleChatSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!chatInput.trim() || isGenerating) return;
+  const submitChat = async (userMsg: string) => {
+    if (isGenerating) return;
 
-    const userMsg = chatInput.trim();
-    setChatInput('');
     setMessages(prev => [...prev, { id: Date.now().toString(), role: 'user', content: userMsg }]);
     setIsGenerating(true);
     setOriginalCode(code); // Save current code as original before AI modifies it
@@ -404,15 +476,40 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
 `;
 
       // Build conversation history for context
-      const historyContents = messages.filter(m => m.id !== '1').map(m => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }]
-      }));
+      let recentMessages = messages.filter(m => m.id !== '1');
+      
+      // Limit to last 10 messages to avoid token limits
+      if (recentMessages.length > 10) {
+        recentMessages = recentMessages.slice(recentMessages.length - 10);
+      }
+      
+      // Ensure the history starts with a 'user' message
+      if (recentMessages.length > 0 && recentMessages[0].role === 'assistant') {
+        recentMessages = recentMessages.slice(1);
+      }
 
-      const contents = [
-        ...historyContents,
-        { role: 'user', parts: [{ text: prompt }] }
-      ];
+      // Ensure alternating roles
+      const historyContents: { role: string, parts: { text: string }[] }[] = [];
+      let lastRole = '';
+      for (const m of recentMessages) {
+        const role = m.role === 'assistant' ? 'model' : 'user';
+        if (role === lastRole) {
+          historyContents[historyContents.length - 1].parts[0].text += '\n\n' + m.content;
+        } else {
+          historyContents.push({
+            role: role,
+            parts: [{ text: m.content }]
+          });
+          lastRole = role;
+        }
+      }
+
+      const contents = [...historyContents];
+      if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+        contents[contents.length - 1].parts[0].text += '\n\n' + prompt;
+      } else {
+        contents.push({ role: 'user', parts: [{ text: prompt }] });
+      }
 
       const timeoutPromise = new Promise((_, reject) => {
         setTimeout(() => {
@@ -437,7 +534,7 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
         fullText += chunk.text;
         
         // Try to extract code block on the fly to update editor
-        const match = fullText.match(/\`\`\`(?:javascript|js)?\\n([\\s\\S]*?)(?:\`\`\`|$)/);
+        const match = fullText.match(/\`\`\`(?:javascript|js)?\n([\s\S]*?)(?:\`\`\`|$)/);
         if (match) {
           extractedCode = match[1].trim();
           setCode(extractedCode);
@@ -445,7 +542,7 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
       }
 
       // Final extraction to ensure we got it right
-      const finalMatch = fullText.match(/\`\`\`(?:javascript|js)?\\n([\\s\\S]*?)\`\`\`/);
+      const finalMatch = fullText.match(/\`\`\`(?:javascript|js)?\n([\s\S]*?)\`\`\`/);
       if (finalMatch) {
         extractedCode = finalMatch[1].trim();
         setCode(extractedCode);
@@ -474,6 +571,18 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
     } finally {
       setIsGenerating(false);
     }
+  };
+
+  const handleChatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim() || isGenerating) return;
+    const userMsg = chatInput.trim();
+    setChatInput('');
+    await submitChat(userMsg);
+  };
+
+  const handleFixError = (errorMessage: string) => {
+    submitChat(`Fix the runtime error: ${errorMessage}`);
   };
 
   const handleExplainCode = async () => {
@@ -554,7 +663,19 @@ Return ONLY the explanation in markdown format. Do not return any code blocks co
                 : 'bg-[#24283b] text-[#c0caf5] rounded-tl-sm border border-[#292e42] markdown-body'
             }`}>
               {m.role === 'assistant' ? (
-                <ReactMarkdown>{m.content}</ReactMarkdown>
+                <>
+                  <ReactMarkdown>{m.content}</ReactMarkdown>
+                  {m.isError && m.errorMessage && (
+                    <button
+                      onClick={() => handleFixError(m.errorMessage!)}
+                      disabled={isGenerating}
+                      className="mt-3 flex items-center gap-1.5 px-3 py-1.5 bg-[#f7768e]/10 hover:bg-[#f7768e]/20 text-[#f7768e] rounded-md text-xs font-medium transition-colors border border-[#f7768e]/30 disabled:opacity-50"
+                    >
+                      <Wrench className="w-3.5 h-3.5" />
+                      Fix This Error
+                    </button>
+                  )}
+                </>
               ) : (
                 m.content
               )}
@@ -709,6 +830,28 @@ Return ONLY the explanation in markdown format. Do not return any code blocks co
     }
   };
 
+  const handleScreenshot = () => {
+    if (!previewContainerRef.current) return;
+    const iframe = previewContainerRef.current.querySelector('iframe');
+    if (iframe && iframe.contentWindow) {
+      const canvas = iframe.contentWindow.document.querySelector('canvas');
+      if (canvas) {
+        try {
+          const dataUrl = canvas.toDataURL('image/png');
+          const a = document.createElement('a');
+          a.href = dataUrl;
+          a.download = `phaser-screenshot-${Date.now()}.png`;
+          a.click();
+        } catch (e) {
+          console.error('Could not take screenshot:', e);
+          alert('Could not take screenshot. This might be due to cross-origin images drawn on the canvas.');
+        }
+      } else {
+        alert('No game canvas found to screenshot.');
+      }
+    }
+  };
+
   const PreviewPanel = () => (
     <div className="flex flex-col h-full bg-[#000000] relative">
       <div className="px-4 py-3 border-b border-[#292e42] flex items-center justify-between text-sm font-semibold text-[#c0caf5] bg-[#1a1d27]">
@@ -717,6 +860,13 @@ Return ONLY the explanation in markdown format. Do not return any code blocks co
           Live Preview
         </div>
         <div className="flex items-center gap-2">
+          <button 
+            onClick={handleScreenshot}
+            className="flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]"
+            title="Take Screenshot"
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
           <button 
             onClick={() => setShowConsole(!showConsole)}
             className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors ${showConsole ? 'bg-[#7aa2f7] text-[#0f111a]' : 'bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]'}`}
@@ -793,19 +943,23 @@ Return ONLY the explanation in markdown format. Do not return any code blocks co
           </div>
         </div>
         <div className="flex items-center gap-2 lg:gap-3">
-          <div className="hidden lg:flex items-center bg-[#24283b] rounded-md px-2 py-1 border border-[#292e42]">
-            <LayoutTemplate className="w-4 h-4 text-[#565f89] mr-2" />
-            <select 
-              className="bg-transparent text-sm text-[#a9b1d6] focus:outline-none cursor-pointer"
-              onChange={handleTemplateSelect}
-              defaultValue=""
+          <form onSubmit={handleGenerateTemplate} className="hidden lg:flex items-center bg-[#24283b] rounded-md px-2 py-1 border border-[#292e42]">
+            <Sparkles className="w-4 h-4 text-[#bb9af7] mr-2" />
+            <input 
+              type="text"
+              value={templateIdea}
+              onChange={e => setTemplateIdea(e.target.value)}
+              placeholder="Describe a game idea..."
+              className="bg-transparent text-sm text-[#a9b1d6] focus:outline-none w-48 placeholder-[#565f89]"
+            />
+            <button 
+              type="submit" 
+              disabled={isGenerating || !templateIdea.trim()} 
+              className="ml-2 text-[#7aa2f7] hover:text-[#8caaee] disabled:opacity-50 text-sm font-medium transition-colors"
             >
-              <option value="" disabled>Load Template...</option>
-              {Object.keys(TEMPLATES).map(name => (
-                <option key={name} value={name}>{name}</option>
-              ))}
-            </select>
-          </div>
+              Generate
+            </button>
+          </form>
           
           <button 
             onClick={handleReset}
