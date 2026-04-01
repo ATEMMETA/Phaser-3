@@ -1,0 +1,5 @@
+{
+  "name": "Phaser AI Studio",
+  "description": "An AI-powered code editor for creating HTML5 games with the Phaser framework.",
+  "requestFramePermissions": []
+}
