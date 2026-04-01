@@ -1,53 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Play, Loader2, Sparkles, Code2, Gamepad2, RotateCcw, Trash2, Send, ImagePlus } from 'lucide-react';
+import { Play, Loader2, Sparkles, Code2, Gamepad2, RotateCcw, Trash2, Send, ImagePlus, Download, LayoutTemplate, SplitSquareHorizontal, Music, Terminal, Maximize2, X } from 'lucide-react';
 import { GoogleGenAI } from '@google/genai';
-
-const DEFAULT_CODE = `const config = {
-    type: Phaser.AUTO,
-    width: 800,
-    height: 600,
-    parent: 'game-container',
-    physics: {
-        default: 'arcade',
-        arcade: {
-            gravity: { y: 200 }
-        }
-    },
-    scene: {
-        preload: preload,
-        create: create
-    }
-};
-
-const game = new Phaser.Game(config);
-
-function preload ()
-{
-    this.load.setBaseURL('https://labs.phaser.io');
-
-    this.load.image('sky', 'assets/skies/space3.png');
-    this.load.image('logo', 'assets/sprites/phaser3-logo.png');
-    this.load.image('red', 'assets/particles/red.png');
-}
-
-function create ()
-{
-    this.add.image(400, 300, 'sky');
-
-    const particles = this.add.particles(0, 0, 'red', {
-        speed: 100,
-        scale: { start: 1, end: 0 },
-        blendMode: 'ADD'
-    });
-
-    const logo = this.physics.add.image(400, 100, 'logo');
-
-    logo.setVelocity(100, 200);
-    logo.setBounce(1, 1);
-    logo.setCollideWorldBounds(true);
-
-    particles.startFollow(logo);
-}`;
+import Editor, { DiffEditor } from '@monaco-editor/react';
+import { Panel, Group, Separator } from 'react-resizable-panels';
+import JSZip from 'jszip';
+import { saveAs } from 'file-saver';
+import ReactMarkdown from 'react-markdown';
+import { DEFAULT_CODE, TEMPLATES } from './templates';
 
 const generateHtml = (gameCode: string, assets: {key: string, dataUrl: string}[] = []) => {
   const assetsMap = assets.reduce((acc, asset) => {
@@ -98,10 +57,41 @@ const generateHtml = (gameCode: string, assets: {key: string, dataUrl: string}[]
   <div id="error-overlay"></div>
   <div id="game-container"></div>
   <script>
+    // Console interception
+    const originalLog = console.log;
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    
+    function safeStringify(obj) {
+      try {
+        return typeof obj === 'object' ? JSON.stringify(obj) : String(obj);
+      } catch (e) {
+        return '[Object]';
+      }
+    }
+    
+    console.log = function(...args) {
+      window.parent.postMessage({ type: 'CONSOLE_LOG', level: 'log', message: args.map(safeStringify).join(' ') }, '*');
+      originalLog.apply(console, args);
+    };
+    console.warn = function(...args) {
+      window.parent.postMessage({ type: 'CONSOLE_LOG', level: 'warn', message: args.map(safeStringify).join(' ') }, '*');
+      originalWarn.apply(console, args);
+    };
+    console.error = function(...args) {
+      window.parent.postMessage({ type: 'CONSOLE_LOG', level: 'error', message: args.map(safeStringify).join(' ') }, '*');
+      originalError.apply(console, args);
+    };
+
+    let errorSent = false;
     window.onerror = function(msg, url, lineNo, columnNo, error) {
       const overlay = document.getElementById('error-overlay');
       overlay.style.display = 'block';
       overlay.innerText = 'Runtime Error: ' + msg;
+      if (!errorSent) {
+        window.parent.postMessage({ type: 'PHASER_ERROR', message: msg }, '*');
+        errorSent = true;
+      }
       return false;
     };
     window.UPLOADED_ASSETS = ${JSON.stringify(assetsMap)};
@@ -111,6 +101,10 @@ const generateHtml = (gameCode: string, assets: {key: string, dataUrl: string}[]
       const overlay = document.getElementById('error-overlay');
       overlay.style.display = 'block';
       overlay.innerText = 'Initialization Error: ' + err.message;
+      if (!errorSent) {
+        window.parent.postMessage({ type: 'PHASER_ERROR', message: err.message }, '*');
+        errorSent = true;
+      }
     }
   </script>
 </body>
@@ -124,20 +118,65 @@ interface Message {
   content: string;
 }
 
+interface LogEntry {
+  id: string;
+  level: 'log' | 'warn' | 'error';
+  message: string;
+  time: string;
+}
+
 export default function App() {
-  const [code, setCode] = useState(DEFAULT_CODE);
-  const [uploadedAssets, setUploadedAssets] = useState<{key: string, name: string, dataUrl: string}[]>([]);
-  const [previewSrc, setPreviewSrc] = useState(generateHtml(DEFAULT_CODE));
-  const [messages, setMessages] = useState<Message[]>([
-    { id: '1', role: 'assistant', content: 'Hello! I am your Phaser AI assistant. Describe the game or changes you want to make, and I will generate the code for you. You can also upload images to use in your game!' }
-  ]);
+  const [code, setCode] = useState(() => localStorage.getItem('phaser_code') || DEFAULT_CODE);
+  const [originalCode, setOriginalCode] = useState(() => localStorage.getItem('phaser_code') || DEFAULT_CODE);
+  const [isDiffView, setIsDiffView] = useState(false);
+  const [uploadedAssets, setUploadedAssets] = useState<{key: string, name: string, dataUrl: string, type: 'image' | 'audio'}[]>(() => {
+    const saved = localStorage.getItem('phaser_assets');
+    if (saved) {
+      try { return JSON.parse(saved); } catch (e) { return []; }
+    }
+    return [];
+  });
+  const [previewSrc, setPreviewSrc] = useState(generateHtml(localStorage.getItem('phaser_code') || DEFAULT_CODE));
+  const [iframeKey, setIframeKey] = useState(Date.now());
+  const [messages, setMessages] = useState<Message[]>(() => {
+    const saved = localStorage.getItem('phaser_messages');
+    return saved ? JSON.parse(saved) : [
+      { id: '1', role: 'assistant', content: 'Hello! I am your Phaser AI assistant. Describe the game or changes you want to make, and I will generate the code for you. You can also upload images and audio to use in your game!' }
+    ];
+  });
   const [chatInput, setChatInput] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationTime, setGenerationTime] = useState(0);
   const [activeTab, setActiveTab] = useState<'chat' | 'code' | 'preview'>('chat');
+  const [isMobile, setIsMobile] = useState(window.innerWidth < 1024);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [showConsole, setShowConsole] = useState(false);
   
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previewContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleResize = () => setIsMobile(window.innerWidth < 1024);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('phaser_code', code);
+  }, [code]);
+
+  useEffect(() => {
+    localStorage.setItem('phaser_messages', JSON.stringify(messages));
+  }, [messages]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('phaser_assets', JSON.stringify(uploadedAssets));
+    } catch (e) {
+      console.warn('Could not save assets to localStorage (quota exceeded)');
+    }
+  }, [uploadedAssets]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -154,9 +193,39 @@ export default function App() {
     return () => clearInterval(interval);
   }, [isGenerating]);
 
+  // Listen for runtime errors and console logs from iframe
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'PHASER_ERROR') {
+        setMessages(prev => {
+          // Prevent duplicate error messages
+          const lastMsg = prev[prev.length - 1];
+          if (lastMsg && lastMsg.content.includes(event.data.message)) return prev;
+          
+          return [...prev, {
+            id: Date.now().toString(),
+            role: 'assistant',
+            content: `I noticed a runtime error in the game: \`${event.data.message}\`. Would you like me to fix it?`
+          }];
+        });
+      } else if (event.data?.type === 'CONSOLE_LOG') {
+        setLogs(prev => [...prev, {
+          id: Date.now().toString() + Math.random().toString(),
+          level: event.data.level,
+          message: event.data.message,
+          time: new Date().toLocaleTimeString()
+        }]);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, []);
+
   const handleRun = () => {
+    setLogs([]);
     setPreviewSrc(generateHtml(code, uploadedAssets));
-    if (window.innerWidth < 1024) {
+    setIframeKey(Date.now());
+    if (isMobile) {
       setActiveTab('preview');
     }
   };
@@ -164,9 +233,80 @@ export default function App() {
   const handleReset = () => {
     if (confirm('Are you sure you want to reset the code to the default template?')) {
       setCode(DEFAULT_CODE);
+      setOriginalCode(DEFAULT_CODE);
       setUploadedAssets([]);
       setPreviewSrc(generateHtml(DEFAULT_CODE));
+      setIframeKey(Date.now());
     }
+  };
+
+  const handleTemplateSelect = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const templateName = e.target.value;
+    if (!templateName) return;
+    
+    if (confirm(`Load ${templateName} template? This will replace your current code.`)) {
+      const newCode = TEMPLATES[templateName as keyof typeof TEMPLATES];
+      setCode(newCode);
+      setOriginalCode(newCode);
+      setPreviewSrc(generateHtml(newCode, uploadedAssets));
+      setIframeKey(Date.now());
+      e.target.value = ''; // Reset dropdown
+    }
+  };
+
+  const handleExportProject = async () => {
+    const zip = new JSZip();
+    
+    // package.json
+    zip.file('package.json', JSON.stringify({
+      name: "phaser-ai-game",
+      version: "1.0.0",
+      type: "module",
+      scripts: {
+        "dev": "vite",
+        "build": "vite build",
+        "preview": "vite preview"
+      },
+      dependencies: {
+        "phaser": "^3.88.2"
+      },
+      devDependencies: {
+        "vite": "^5.0.0"
+      }
+    }, null, 2));
+
+    // index.html
+    zip.file('index.html', `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Phaser Game</title>
+    <style>
+      body { margin: 0; padding: 0; background-color: #000; overflow: hidden; display: flex; justify-content: center; align-items: center; height: 100vh; }
+      canvas { max-width: 100%; max-height: 100%; object-fit: contain; }
+    </style>
+  </head>
+  <body>
+    <div id="game-container"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>`);
+
+    // src/main.js
+    let finalCode = code;
+    if (uploadedAssets.length > 0) {
+      const assetsObj = uploadedAssets.reduce((acc, asset) => {
+        acc[asset.key] = asset.dataUrl;
+        return acc;
+      }, {} as Record<string, string>);
+      finalCode = `window.UPLOADED_ASSETS = ${JSON.stringify(assetsObj)};\n\n` + finalCode;
+    }
+    
+    zip.file('src/main.js', `import Phaser from 'phaser';\n\n${finalCode}`);
+
+    const content = await zip.generateAsync({ type: 'blob' });
+    saveAs(content, 'phaser-project.zip');
   };
 
   const handleDownloadCode = () => {
@@ -184,7 +324,8 @@ export default function App() {
 
   const handleClearChat = () => {
     if (confirm('Clear chat history?')) {
-      setMessages([{ id: Date.now().toString(), role: 'assistant', content: 'Chat cleared. How can I help you?' }]);
+      const initialMsg = [{ id: Date.now().toString(), role: 'assistant', content: 'Chat cleared. How can I help you?' }];
+      setMessages(initialMsg as Message[]);
     }
   };
 
@@ -192,41 +333,28 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const isAudio = file.type.startsWith('audio/');
     const reader = new FileReader();
     reader.onload = (event) => {
       const dataUrl = event.target?.result as string;
       const key = `asset_${uploadedAssets.length + 1}`;
       setUploadedAssets(prev => {
-        const newAssets = [...prev, { key, name: file.name, dataUrl }];
-        // Update preview with new assets so they are available in window.UPLOADED_ASSETS
+        const newAssets = [...prev, { key, name: file.name, dataUrl, type: (isAudio ? 'audio' : 'image') as 'audio' | 'image' }];
         setPreviewSrc(generateHtml(code, newAssets));
+        setIframeKey(Date.now());
         return newAssets;
       });
       
       setMessages(prev => [...prev, {
         id: Date.now().toString(),
         role: 'assistant',
-        content: `Image '${file.name}' uploaded successfully! You can now ask me to use it in the game.`
+        content: `${isAudio ? 'Audio' : 'Image'} '${file.name}' uploaded successfully! You can now ask me to use it in the game.`
       }]);
     };
     reader.readAsDataURL(file);
     
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const target = e.target as HTMLTextAreaElement;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const newCode = code.substring(0, start) + '    ' + code.substring(end);
-      setCode(newCode);
-      setTimeout(() => {
-        target.selectionStart = target.selectionEnd = start + 4;
-      }, 0);
     }
   };
 
@@ -238,12 +366,13 @@ export default function App() {
     setChatInput('');
     setMessages(prev => [...prev, { id: Date.now().toString(), role: 'user', content: userMsg }]);
     setIsGenerating(true);
+    setOriginalCode(code); // Save current code as original before AI modifies it
 
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
       
       const assetsInfo = uploadedAssets.length > 0 
-        ? `\nThe user has uploaded custom images. They are available in the global window.UPLOADED_ASSETS object.\nTo load them in preload(), use: \n${uploadedAssets.map(a => `this.load.image('${a.key}', window.UPLOADED_ASSETS['${a.key}']); // ${a.name}`).join('\n')}\n\nCRITICAL: If the user wants to create an HTML5 animation from an uploaded image, you MUST load it as a spritesheet instead of an image. Example:\nthis.load.spritesheet('asset_1', window.UPLOADED_ASSETS['asset_1'], { frameWidth: 32, frameHeight: 32 });\nThen create the animation using this.anims.create(). Guess the frameWidth and frameHeight if not provided, or ask the user to specify them.\n`
+        ? `\nThe user has uploaded custom assets. They are available in the global window.UPLOADED_ASSETS object.\nTo load them in preload(), use: \n${uploadedAssets.map(a => `this.load.${a.type === 'audio' ? 'audio' : 'image'}('${a.key}', window.UPLOADED_ASSETS['${a.key}']); // ${a.name}`).join('\n')}\n\nCRITICAL: If the user wants to create an HTML5 animation from an uploaded image, you MUST load it as a spritesheet instead of an image. Example:\nthis.load.spritesheet('asset_1', window.UPLOADED_ASSETS['asset_1'], { frameWidth: 32, frameHeight: 32 });\nThen create the animation using this.anims.create(). Guess the frameWidth and frameHeight if not provided, or ask the user to specify them.\nFor audio, play it using: this.sound.add('asset_key').play();\n`
         : '';
 
       const prompt = `
@@ -274,37 +403,65 @@ Common assets:
 Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include any other explanations.
 `;
 
+      // Build conversation history for context
+      const historyContents = messages.filter(m => m.id !== '1').map(m => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }]
+      }));
+
+      const contents = [
+        ...historyContents,
+        { role: 'user', parts: [{ text: prompt }] }
+      ];
+
       const timeoutPromise = new Promise((_, reject) => {
         setTimeout(() => {
           reject(new Error("The request timed out after 10 minutes. Please try again with a simpler request."));
         }, 600000);
       });
 
-      const response = await Promise.race([
-        ai.models.generateContent({
-          model: 'gemini-3.1-pro-preview',
-          contents: prompt,
-          config: {
-            temperature: 0.2,
-          }
-        }),
-        timeoutPromise
-      ]) as any;
+      const responseStreamPromise = ai.models.generateContentStream({
+        model: 'gemini-3.1-pro-preview',
+        contents: contents as any,
+        config: {
+          temperature: 0.2,
+        }
+      });
 
-      const responseText = response.text || '';
-      const match = responseText.match(/```(?:javascript|js)?\n([\s\S]*?)```/);
-      const newCode = match ? match[1].trim() : responseText.trim();
+      const responseStream = await Promise.race([responseStreamPromise, timeoutPromise]) as any;
 
-      setCode(newCode);
-      setPreviewSrc(generateHtml(newCode, uploadedAssets));
+      let fullText = '';
+      let extractedCode = code;
+
+      for await (const chunk of responseStream) {
+        fullText += chunk.text;
+        
+        // Try to extract code block on the fly to update editor
+        const match = fullText.match(/\`\`\`(?:javascript|js)?\\n([\\s\\S]*?)(?:\`\`\`|$)/);
+        if (match) {
+          extractedCode = match[1].trim();
+          setCode(extractedCode);
+        }
+      }
+
+      // Final extraction to ensure we got it right
+      const finalMatch = fullText.match(/\`\`\`(?:javascript|js)?\\n([\\s\\S]*?)\`\`\`/);
+      if (finalMatch) {
+        extractedCode = finalMatch[1].trim();
+        setCode(extractedCode);
+      }
+
+      // Auto-run after generation
+      setPreviewSrc(generateHtml(extractedCode, uploadedAssets));
+      setIframeKey(Date.now());
       
       setMessages(prev => [...prev, { 
         id: Date.now().toString(), 
         role: 'assistant', 
-        content: 'I have updated the code based on your request. The preview has been refreshed.' 
+        content: 'I have updated the code based on your request. The preview has been refreshed automatically.' 
       }]);
       
-      if (window.innerWidth < 1024) {
+      if (isMobile) {
         setActiveTab('preview');
       }
     } catch (error: any) {
@@ -318,6 +475,309 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
       setIsGenerating(false);
     }
   };
+
+  const handleExplainCode = async () => {
+    if (isGenerating) return;
+    
+    const userMsg = "Please explain how this code works.";
+    setMessages(prev => [...prev, { id: Date.now().toString(), role: 'user', content: userMsg }]);
+    setIsGenerating(true);
+    
+    if (isMobile) {
+      setActiveTab('chat');
+    }
+
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      
+      const prompt = `
+You are an expert Phaser 3 game developer.
+Please explain the following Phaser 3 game code in a clear, concise way. Break down the main components (preload, create, update) and explain what they do.
+
+CURRENT CODE:
+\`\`\`javascript
+${code}
+\`\`\`
+
+Return ONLY the explanation in markdown format. Do not return any code blocks containing the full code.
+`;
+
+      const contents = [
+        { role: 'user', parts: [{ text: prompt }] }
+      ];
+
+      const responseStream = await ai.models.generateContentStream({
+        model: 'gemini-3.1-pro-preview',
+        contents: contents as any,
+      });
+
+      let fullText = '';
+      const messageId = Date.now().toString();
+      
+      setMessages(prev => [...prev, { id: messageId, role: 'assistant', content: '' }]);
+
+      for await (const chunk of responseStream) {
+        fullText += chunk.text;
+        setMessages(prev => prev.map(m => m.id === messageId ? { ...m, content: fullText } : m));
+      }
+
+    } catch (error: any) {
+      console.error('AI Error:', error);
+      setMessages(prev => [...prev, { 
+        id: Date.now().toString(), 
+        role: 'assistant', 
+        content: `Error generating explanation: ${error.message}` 
+      }]);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const ChatPanel = () => (
+    <div className="flex flex-col h-full bg-[#1a1d27]">
+      <div className="px-4 py-3 border-b border-[#292e42] flex items-center justify-between text-sm font-semibold text-[#c0caf5]">
+        <div className="flex items-center gap-2">
+          <Sparkles className="w-4 h-4 text-[#bb9af7]" />
+          AI Assistant
+        </div>
+        <button onClick={handleClearChat} className="text-[#565f89] hover:text-[#f7768e] transition-colors" title="Clear Chat">
+          <Trash2 className="w-4 h-4" />
+        </button>
+      </div>
+      
+      <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
+        {messages.map(m => (
+          <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+            <div className={`max-w-[90%] p-3 rounded-xl text-sm leading-relaxed ${
+              m.role === 'user' 
+                ? 'bg-[#7aa2f7] text-[#0f111a] rounded-tr-sm' 
+                : 'bg-[#24283b] text-[#c0caf5] rounded-tl-sm border border-[#292e42] markdown-body'
+            }`}>
+              {m.role === 'assistant' ? (
+                <ReactMarkdown>{m.content}</ReactMarkdown>
+              ) : (
+                m.content
+              )}
+            </div>
+          </div>
+        ))}
+        {isGenerating && (
+          <div className="flex items-center gap-3 text-sm text-[#bb9af7] bg-[#24283b]/50 p-3 rounded-xl rounded-tl-sm border border-[#292e42] w-fit">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Writing code... ({generationTime}s)
+          </div>
+        )}
+        <div ref={messagesEndRef} />
+      </div>
+
+      {/* Uploaded Assets Preview */}
+      {uploadedAssets.length > 0 && (
+        <div className="px-4 py-2 border-t border-[#292e42] bg-[#1a1d27] flex gap-2 overflow-x-auto custom-scrollbar">
+          {uploadedAssets.map(asset => (
+            <div key={asset.key} className="relative group shrink-0">
+              {asset.type === 'image' ? (
+                <img src={asset.dataUrl} alt={asset.name} className="h-12 w-12 object-cover rounded-md border border-[#292e42]" />
+              ) : (
+                <div className="h-12 w-12 flex items-center justify-center bg-[#24283b] rounded-md border border-[#292e42]">
+                  <Music className="w-6 h-6 text-[#bb9af7]" />
+                </div>
+              )}
+              <button 
+                onClick={() => setUploadedAssets(prev => prev.filter(a => a.key !== asset.key))}
+                className="absolute -top-1.5 -right-1.5 bg-[#f7768e] text-white rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+              <div className="absolute bottom-0 left-0 right-0 bg-black/60 text-[10px] text-white truncate px-1 rounded-b-md text-center">
+                {asset.key}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="p-4 border-t border-[#292e42] bg-[#1a1d27]">
+        <form onSubmit={handleChatSubmit} className="relative flex items-center gap-2">
+          <input
+            type="file"
+            accept="image/*,audio/*"
+            className="hidden"
+            ref={fileInputRef}
+            onChange={handleFileUpload}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="p-2.5 bg-[#24283b] hover:bg-[#292e42] text-[#a9b1d6] rounded-lg transition-colors border border-[#292e42]"
+            title="Upload Image or Audio"
+          >
+            <ImagePlus className="w-5 h-5" />
+          </button>
+          <div className="relative flex-1">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={e => setChatInput(e.target.value)}
+              placeholder="Ask AI to update game..."
+              className="w-full bg-[#24283b] border border-[#292e42] rounded-lg pl-4 pr-10 py-2.5 text-sm text-[#c0caf5] placeholder-[#565f89] focus:outline-none focus:border-[#7aa2f7] focus:ring-1 focus:ring-[#7aa2f7] transition-all shadow-inner"
+            />
+            <button 
+              type="submit" 
+              disabled={isGenerating || !chatInput.trim()} 
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 bg-[#7aa2f7] hover:bg-[#8caaee] rounded-md text-[#0f111a] disabled:opacity-50 disabled:bg-[#292e42] disabled:text-[#565f89] transition-colors"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+
+  const CodePanel = () => (
+    <div className="flex flex-col h-full bg-[#1a1b26]">
+      <div className="px-4 py-3 border-b border-[#292e42] flex items-center justify-between text-sm font-semibold text-[#c0caf5] bg-[#1a1d27]">
+        <div className="flex items-center gap-2">
+          <Code2 className="w-4 h-4 text-[#9ece6a]" />
+          game.js
+        </div>
+        <div className="flex items-center gap-2">
+          <button 
+            onClick={handleExplainCode}
+            className="flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]"
+            title="Explain Code"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Explain
+          </button>
+          <button 
+            onClick={() => setIsDiffView(!isDiffView)}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors ${isDiffView ? 'bg-[#7aa2f7] text-[#0f111a]' : 'bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]'}`}
+            title="Toggle Diff View"
+          >
+            <SplitSquareHorizontal className="w-3.5 h-3.5" />
+            Diff
+          </button>
+        </div>
+      </div>
+      <div className="flex-1 relative">
+        {isDiffView ? (
+          <DiffEditor
+            height="100%"
+            language="javascript"
+            theme="vs-dark"
+            original={originalCode}
+            modified={code}
+            options={{
+              minimap: { enabled: false },
+              fontSize: 14,
+              wordWrap: 'on',
+              scrollBeyondLastLine: false,
+              padding: { top: 16, bottom: 16 },
+              fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+              renderSideBySide: !isMobile
+            }}
+          />
+        ) : (
+          <Editor
+            height="100%"
+            defaultLanguage="javascript"
+            theme="vs-dark"
+            value={code}
+            onChange={(value) => setCode(value || '')}
+            options={{
+              minimap: { enabled: false },
+              fontSize: 14,
+              wordWrap: 'on',
+              scrollBeyondLastLine: false,
+              padding: { top: 16, bottom: 16 },
+              fontFamily: "'JetBrains Mono', 'Fira Code', monospace"
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      previewContainerRef.current?.requestFullscreen().catch(err => {
+        console.error(`Error attempting to enable fullscreen: ${err.message}`);
+      });
+    } else {
+      document.exitFullscreen();
+    }
+  };
+
+  const PreviewPanel = () => (
+    <div className="flex flex-col h-full bg-[#000000] relative">
+      <div className="px-4 py-3 border-b border-[#292e42] flex items-center justify-between text-sm font-semibold text-[#c0caf5] bg-[#1a1d27]">
+        <div className="flex items-center gap-2">
+          <Play className="w-4 h-4 text-[#e0af68]" />
+          Live Preview
+        </div>
+        <div className="flex items-center gap-2">
+          <button 
+            onClick={() => setShowConsole(!showConsole)}
+            className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors ${showConsole ? 'bg-[#7aa2f7] text-[#0f111a]' : 'bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]'}`}
+            title="Toggle Console"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            Console {logs.length > 0 && `(${logs.length})`}
+          </button>
+          <button 
+            onClick={toggleFullscreen}
+            className="flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors bg-[#24283b] text-[#a9b1d6] hover:bg-[#292e42]"
+            title="Fullscreen"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+      <div className="flex-1 relative bg-[url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAiIGhlaWdodD0iMjAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGNpcmNsZSBjeD0iMiIgY3k9IjIiIHI9IjEiIGZpbGw9IiMzMzMiLz48L3N2Zz4=')] overflow-hidden flex flex-col">
+        <div className="flex-1 relative" ref={previewContainerRef}>
+          <iframe
+            key={iframeKey}
+            srcDoc={previewSrc}
+            title="Game Preview"
+            className="absolute inset-0 w-full h-full border-none bg-black"
+            sandbox="allow-scripts allow-same-origin"
+          />
+        </div>
+        
+        {/* Console Panel */}
+        {showConsole && (
+          <div className="h-1/3 min-h-[150px] bg-[#1a1b26] border-t border-[#292e42] flex flex-col">
+            <div className="flex items-center justify-between px-3 py-1.5 bg-[#1a1d27] border-b border-[#292e42]">
+              <span className="text-xs font-mono text-[#a9b1d6]">Console Output</span>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setLogs([])} className="text-xs text-[#565f89] hover:text-[#c0caf5]">Clear</button>
+                <button onClick={() => setShowConsole(false)} className="text-[#565f89] hover:text-[#c0caf5]">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 font-mono text-xs custom-scrollbar">
+              {logs.length === 0 ? (
+                <div className="text-[#565f89] italic">No console output...</div>
+              ) : (
+                logs.map(log => (
+                  <div key={log.id} className={`py-1 border-b border-[#292e42]/50 flex gap-2 ${
+                    log.level === 'error' ? 'text-[#f7768e]' : 
+                    log.level === 'warn' ? 'text-[#e0af68]' : 
+                    'text-[#c0caf5]'
+                  }`}>
+                    <span className="text-[#565f89] shrink-0">[{log.time}]</span>
+                    <span className="break-all whitespace-pre-wrap">{log.message}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <div className="flex flex-col h-screen bg-[#0f111a] text-[#a9b1d6] font-sans">
@@ -333,6 +793,20 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
           </div>
         </div>
         <div className="flex items-center gap-2 lg:gap-3">
+          <div className="hidden lg:flex items-center bg-[#24283b] rounded-md px-2 py-1 border border-[#292e42]">
+            <LayoutTemplate className="w-4 h-4 text-[#565f89] mr-2" />
+            <select 
+              className="bg-transparent text-sm text-[#a9b1d6] focus:outline-none cursor-pointer"
+              onChange={handleTemplateSelect}
+              defaultValue=""
+            >
+              <option value="" disabled>Load Template...</option>
+              {Object.keys(TEMPLATES).map(name => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+            </select>
+          </div>
+          
           <button 
             onClick={handleReset}
             className="hidden lg:flex items-center gap-2 px-3 py-1.5 hover:bg-[#24283b] text-[#a9b1d6] text-sm font-medium rounded-md transition-colors"
@@ -341,13 +815,23 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
             <RotateCcw className="w-4 h-4" />
             Reset
           </button>
+          
+          <button 
+            onClick={handleExportProject}
+            className="hidden lg:flex items-center gap-2 px-3 py-1.5 hover:bg-[#24283b] text-[#a9b1d6] text-sm font-medium rounded-md transition-colors"
+            title="Export as Vite Project"
+          >
+            <Download className="w-4 h-4" />
+            Export Project
+          </button>
+
           <button 
             onClick={handleDownloadCode}
             className="flex items-center gap-2 px-4 lg:px-5 py-1.5 lg:py-2 bg-[#e0af68] hover:bg-[#f0c078] text-[#0f111a] text-sm font-bold rounded-md transition-colors shadow-lg shadow-[#e0af68]/20"
-            title="Download Code"
+            title="Download HTML"
           >
             <Code2 className="w-4 h-4 fill-current" />
-            Download
+            HTML
           </button>
           <button 
             onClick={handleRun}
@@ -361,151 +845,60 @@ Return ONLY the JavaScript code inside a \`\`\`javascript block. Do not include 
 
       {/* Main Workspace */}
       <main className="flex flex-1 overflow-hidden relative">
-        {/* Left Panel: Chat */}
-        <div className={`w-full lg:w-1/4 lg:min-w-[320px] lg:max-w-[400px] flex-col border-r border-[#292e42] bg-[#1a1d27] ${activeTab === 'chat' ? 'flex' : 'hidden lg:flex'}`}>
-          <div className="px-4 py-3 border-b border-[#292e42] flex items-center justify-between text-sm font-semibold text-[#c0caf5]">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#bb9af7]" />
-              AI Assistant
+        {isMobile ? (
+          // Mobile Layout (Tabs)
+          <>
+            <div className={`w-full h-full ${activeTab === 'chat' ? 'block' : 'hidden'}`}>
+              <ChatPanel />
             </div>
-            <button onClick={handleClearChat} className="text-[#565f89] hover:text-[#f7768e] transition-colors" title="Clear Chat">
-              <Trash2 className="w-4 h-4" />
-            </button>
-          </div>
-          
-          <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
-            {messages.map(m => (
-              <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
-                <div className={`max-w-[90%] p-3 rounded-xl text-sm leading-relaxed ${
-                  m.role === 'user' 
-                    ? 'bg-[#7aa2f7] text-[#0f111a] rounded-tr-sm' 
-                    : 'bg-[#24283b] text-[#c0caf5] rounded-tl-sm border border-[#292e42]'
-                }`}>
-                  {m.content}
-                </div>
-              </div>
-            ))}
-            {isGenerating && (
-              <div className="flex items-center gap-3 text-sm text-[#bb9af7] bg-[#24283b]/50 p-3 rounded-xl rounded-tl-sm border border-[#292e42] w-fit">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Writing code... ({generationTime}s)
-              </div>
-            )}
-            <div ref={messagesEndRef} />
-          </div>
-
-          {/* Uploaded Assets Preview */}
-          {uploadedAssets.length > 0 && (
-            <div className="px-4 py-2 border-t border-[#292e42] bg-[#1a1d27] flex gap-2 overflow-x-auto custom-scrollbar">
-              {uploadedAssets.map(asset => (
-                <div key={asset.key} className="relative group shrink-0">
-                  <img src={asset.dataUrl} alt={asset.name} className="h-12 w-12 object-cover rounded-md border border-[#292e42]" />
-                  <button 
-                    onClick={() => setUploadedAssets(prev => prev.filter(a => a.key !== asset.key))}
-                    className="absolute -top-1.5 -right-1.5 bg-[#f7768e] text-white rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition-opacity"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                  <div className="absolute bottom-0 left-0 right-0 bg-black/60 text-[10px] text-white truncate px-1 rounded-b-md text-center">
-                    {asset.key}
-                  </div>
-                </div>
-              ))}
+            <div className={`w-full h-full ${activeTab === 'code' ? 'block' : 'hidden'}`}>
+              <CodePanel />
             </div>
-          )}
-
-          <div className="p-4 border-t border-[#292e42] bg-[#1a1d27]">
-            <form onSubmit={handleChatSubmit} className="relative flex items-center gap-2">
-              <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                ref={fileInputRef}
-                onChange={handleFileUpload}
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="p-2.5 bg-[#24283b] hover:bg-[#292e42] text-[#a9b1d6] rounded-lg transition-colors border border-[#292e42]"
-                title="Upload Image"
-              >
-                <ImagePlus className="w-5 h-5" />
-              </button>
-              <div className="relative flex-1">
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={e => setChatInput(e.target.value)}
-                  placeholder="Ask AI to update game..."
-                  className="w-full bg-[#24283b] border border-[#292e42] rounded-lg pl-4 pr-10 py-2.5 text-sm text-[#c0caf5] placeholder-[#565f89] focus:outline-none focus:border-[#7aa2f7] focus:ring-1 focus:ring-[#7aa2f7] transition-all shadow-inner"
-                />
-                <button 
-                  type="submit" 
-                  disabled={isGenerating || !chatInput.trim()} 
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 bg-[#7aa2f7] hover:bg-[#8caaee] rounded-md text-[#0f111a] disabled:opacity-50 disabled:bg-[#292e42] disabled:text-[#565f89] transition-colors"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-
-        {/* Center Panel: Code Editor */}
-        <div className={`w-full lg:w-2/5 lg:min-w-[400px] flex-col border-r border-[#292e42] ${activeTab === 'code' ? 'flex' : 'hidden lg:flex'}`}>
-          <div className="px-4 py-3 border-b border-[#292e42] flex items-center gap-2 text-sm font-semibold text-[#c0caf5] bg-[#1a1d27]">
-            <Code2 className="w-4 h-4 text-[#9ece6a]" />
-            game.js
-          </div>
-          <div className="flex-1 relative bg-[#1a1b26]">
-            <textarea
-              value={code}
-              onChange={e => setCode(e.target.value)}
-              onKeyDown={handleKeyDown}
-              className="absolute inset-0 w-full h-full bg-transparent text-[#c0caf5] font-mono text-[13px] leading-relaxed p-4 resize-none focus:outline-none custom-scrollbar"
-              spellCheck={false}
-            />
-          </div>
-        </div>
-
-        {/* Right Panel: Preview */}
-        <div className={`w-full lg:flex-1 lg:min-w-[300px] flex-col bg-[#000000] ${activeTab === 'preview' ? 'flex' : 'hidden lg:flex'}`}>
-          <div className="px-4 py-3 border-b border-[#292e42] flex items-center gap-2 text-sm font-semibold text-[#c0caf5] bg-[#1a1d27]">
-            <Play className="w-4 h-4 text-[#e0af68]" />
-            Live Preview
-          </div>
-          <div className="flex-1 relative bg-[url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAiIGhlaWdodD0iMjAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGNpcmNsZSBjeD0iMiIgY3k9IjIiIHI9IjEiIGZpbGw9IiMzMzMiLz48L3N2Zz4=')]">
-            <iframe
-              srcDoc={previewSrc}
-              title="Game Preview"
-              className="absolute inset-0 w-full h-full border-none"
-              sandbox="allow-scripts allow-same-origin"
-            />
-          </div>
-        </div>
+            <div className={`w-full h-full ${activeTab === 'preview' ? 'block' : 'hidden'}`}>
+              <PreviewPanel />
+            </div>
+          </>
+        ) : (
+          // Desktop Layout (Resizable Panels)
+          <Group orientation="horizontal" className="w-full h-full">
+            <Panel defaultSize={25} minSize={20} className="border-r border-[#292e42]">
+              <ChatPanel />
+            </Panel>
+            <Separator className="w-1.5 bg-[#1a1d27] hover:bg-[#7aa2f7] cursor-col-resize transition-colors" />
+            <Panel defaultSize={40} minSize={20} className="border-r border-[#292e42]">
+              <CodePanel />
+            </Panel>
+            <Separator className="w-1.5 bg-[#1a1d27] hover:bg-[#7aa2f7] cursor-col-resize transition-colors" />
+            <Panel defaultSize={35} minSize={20}>
+              <PreviewPanel />
+            </Panel>
+          </Group>
+        )}
       </main>
 
       {/* Mobile Tab Bar */}
-      <div className="lg:hidden flex border-t border-[#292e42] bg-[#1a1d27] z-10">
-        <button 
-          onClick={() => setActiveTab('chat')} 
-          className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'chat' ? 'text-[#7aa2f7]' : 'text-[#565f89]'}`}
-        >
-          <Sparkles className="w-5 h-5" /> Chat
-        </button>
-        <button 
-          onClick={() => setActiveTab('code')} 
-          className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'code' ? 'text-[#9ece6a]' : 'text-[#565f89]'}`}
-        >
-          <Code2 className="w-5 h-5" /> Code
-        </button>
-        <button 
-          onClick={() => setActiveTab('preview')} 
-          className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'preview' ? 'text-[#e0af68]' : 'text-[#565f89]'}`}
-        >
-          <Play className="w-5 h-5" /> Preview
-        </button>
-      </div>
+      {isMobile && (
+        <div className="flex border-t border-[#292e42] bg-[#1a1d27] z-10">
+          <button 
+            onClick={() => setActiveTab('chat')} 
+            className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'chat' ? 'text-[#7aa2f7]' : 'text-[#565f89]'}`}
+          >
+            <Sparkles className="w-5 h-5" /> Chat
+          </button>
+          <button 
+            onClick={() => setActiveTab('code')} 
+            className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'code' ? 'text-[#9ece6a]' : 'text-[#565f89]'}`}
+          >
+            <Code2 className="w-5 h-5" /> Code
+          </button>
+          <button 
+            onClick={() => setActiveTab('preview')} 
+            className={`flex-1 py-3 flex flex-col justify-center items-center gap-1 text-xs font-medium ${activeTab === 'preview' ? 'text-[#e0af68]' : 'text-[#565f89]'}`}
+          >
+            <Play className="w-5 h-5" /> Preview
+          </button>
+        </div>
+      )}
     </div>
   );
 }
